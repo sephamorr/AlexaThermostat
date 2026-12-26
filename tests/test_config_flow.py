@@ -26,6 +26,7 @@ from custom_components.alexa_thermostat.const import (
     CONF_HASS_URL,
     CONF_OTP_SECRET,
     CONF_SCAN_INTERVAL,
+    CONF_SCHEDULE_CARD,
     CONF_TOKENS,
     DOMAIN,
 )
@@ -344,16 +345,28 @@ async def test_reauth_failure_shows_reauth_form(
 async def test_options_flow(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry, no_setup: None
 ) -> None:
-    """The scan interval can be changed."""
+    """The scan interval and the schedule card option can be changed."""
     mock_config_entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
     assert result["step_id"] == "init"
 
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_SCAN_INTERVAL: 120}
+        result["flow_id"], {CONF_SCAN_INTERVAL: 120, CONF_SCHEDULE_CARD: True}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert mock_config_entry.options == {CONF_SCAN_INTERVAL: 120}
+    assert mock_config_entry.options == {CONF_SCAN_INTERVAL: 120, CONF_SCHEDULE_CARD: True}
+
+
+async def test_options_flow_leaves_the_card_off_by_default(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, no_setup: None
+) -> None:
+    """Submitting the form without touching the checkbox keeps the card off."""
+    mock_config_entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_SCAN_INTERVAL: 60}
+    )
+    assert mock_config_entry.options == {CONF_SCAN_INTERVAL: 60, CONF_SCHEDULE_CARD: False}
 
 
 async def test_alexa_media_player_entries_are_never_read(

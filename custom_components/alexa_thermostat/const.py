@@ -13,6 +13,7 @@ CONF_HASS_URL: Final = "hass_url"
 CONF_TOKENS: Final = "tokens"
 CONF_DEVICE_UUID: Final = "device_uuid"
 CONF_SCAN_INTERVAL: Final = "scan_interval"
+CONF_SCHEDULE_CARD: Final = "schedule_card"
 
 DEFAULT_AMAZON_DOMAIN: Final = "amazon.com"
 AMAZON_DOMAINS: Final = [
@@ -33,6 +34,9 @@ AMAZON_DOMAINS: Final = [
 DEFAULT_SCAN_INTERVAL: Final = 60
 MIN_SCAN_INTERVAL: Final = 30
 MAX_SCAN_INTERVAL: Final = 3600
+
+# The schedule card is only added to the frontend when asked for.
+DEFAULT_SCHEDULE_CARD: Final = False
 
 # Alexa needs a moment before a command shows up in its state API.
 COMMAND_SETTLE_DELAY: Final = timedelta(seconds=15)

@@ -19,9 +19,10 @@ from .api import (
     RangeSetting,
     TemperatureScale,
     ThermostatDevice,
+    ThermostatState,
 )
 from .coordinator import AlexaThermostatConfigEntry, AlexaThermostatCoordinator
-from .entity import AlexaThermostatEntity
+from .entity import AlexaThermostatEntity, async_add_entities_from_state
 from .vacation import async_apply_vacation_temperatures, rounded, vacation_settings
 
 PARALLEL_UPDATES = 1
@@ -35,23 +36,22 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add a number for each brightness setting a thermostat reports."""
-    coordinator = entry.runtime_data.coordinator
-    states = coordinator.data or {}
+    async_add_entities_from_state(entry, async_add_entities, _numbers)
+
+
+def _numbers(
+    coordinator: AlexaThermostatCoordinator, device: ThermostatDevice, state: ThermostatState
+) -> list[NumberEntity]:
     entities: list[NumberEntity] = [
         AlexaBrightnessNumber(coordinator, device, field)
-        for device in coordinator.devices.values()
         for field in BRIGHTNESS_FIELDS
-        if (state := states.get(device.endpoint_id)) is not None
-        and getattr(state, field) is not None
+        if getattr(state, field) is not None
     ]
-    entities.extend(
-        AlexaVacationTemperatureNumber(coordinator, device, side)
-        for device in coordinator.devices.values()
-        if (state := states.get(device.endpoint_id)) is not None
-        and state.schedule_enabled is not None
-        for side in ("heat", "cool")
-    )
-    async_add_entities(entities)
+    if state.schedule_enabled is not None:
+        entities.extend(
+            AlexaVacationTemperatureNumber(coordinator, device, side) for side in ("heat", "cool")
+        )
+    return entities
 
 
 class AlexaBrightnessNumber(AlexaThermostatEntity, NumberEntity):

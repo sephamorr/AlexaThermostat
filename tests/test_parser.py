@@ -175,6 +175,25 @@ def test_parse_smart_thermostat_extras() -> None:
     assert state.inactive_brightness == RangeSetting("2", 3.0, 0.0, 5.0, 1.0)
 
 
+def test_parse_state_with_features_but_no_readings_is_not_available() -> None:
+    """An unreachable thermostat lists its features and configuration, but no values."""
+    with pytest.raises(AlexaApiError, match="State not available"):
+        parse_thermostat_state(load_fixture("state_features_without_values.json"))
+
+
+def test_parse_unreachable_thermostat_is_not_available() -> None:
+    """An unplugged thermostat still reports its last values, but reachability says so."""
+    response = load_fixture("state_unreachable.json")
+    with pytest.raises(AlexaApiError, match="unreachable"):
+        parse_thermostat_state(response)
+
+    for feature in response["data"]["endpoint"]["features"]:
+        for prop in feature.get("properties") or []:
+            if prop["name"] == "reachability":
+                prop["reachabilityStatusValue"] = "OK"
+    assert parse_thermostat_state(response).target_setpoint is not None
+
+
 def test_parse_weekly_schedule() -> None:
     """Every weekday is parsed, entries sorted by start time."""
     schedule = parse_weekly_schedule(load_fixture("weekly_schedule.json"))
@@ -190,6 +209,33 @@ def test_parse_weekly_schedule() -> None:
         Temperature(80.0, TemperatureScale.FAHRENHEIT),
     )
     assert schedule.comfort(ActivityType.AWAY) is None
+
+
+def test_parse_weekly_schedule_marks_days_it_cannot_read_in_full() -> None:
+    """Entries that cannot be written back unchanged mark their day as unreadable."""
+    response = load_fixture("weekly_schedule.json")
+    weekly = response["data"]["setEndpointFeatures"]["featureControlResponses"][0][
+        "responsePayload"
+    ]["weeklySchedule"]
+    del weekly["Wednesday"][0]["setpoints"]["upperSetpoint"]  # single setpoint
+    weekly["Thursday"][0]["fanSetting"]["mode"] = "TURBO"  # unknown fan setting
+    weekly["Friday"][0]["activityType"]["activityType"] = "PARTY"  # unknown activity
+    del weekly["Saturday"][0]["fanSetting"]  # no fan setting at all is fine
+
+    schedule = parse_weekly_schedule(response)
+
+    assert schedule.unreadable_days == {"Wednesday", "Thursday", "Friday"}
+    assert len(schedule.day("Wednesday")) == len(weekly["Wednesday"]) - 1
+    assert schedule.day("Thursday")[0].fan_mode is None
+    assert schedule.day("Friday")[0].activity is None
+    assert schedule.day("Saturday")[0].fan_mode is None
+    # Replacing a day clears its mark.
+    assert schedule.with_day("Wednesday", ()).unreadable_days == {"Thursday", "Friday"}
+
+
+def test_parse_weekly_schedule_reads_the_fixture_in_full() -> None:
+    """The real-device fixture has nothing the parser drops."""
+    assert parse_weekly_schedule(load_fixture("weekly_schedule.json")).unreadable_days == set()
 
 
 def test_parse_weekly_schedule_raises_on_command_error() -> None:

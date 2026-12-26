@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from typing import Any
 
@@ -10,10 +11,12 @@ import pytest
 
 from custom_components.alexa_thermostat.api import (
     WEEKDAYS,
+    AlexaApiError,
     AlexaAuthError,
     AlexaCommandError,
     AlexaConnectionError,
     AlexaThermostatClient,
+    FanMode,
     RangeSetting,
     Temperature,
     TemperatureScale,
@@ -285,6 +288,21 @@ async def test_weekly_schedule_round_trip_payload(
     assert set(weekly) == {"temperatureScale", *WEEKDAYS}
 
 
+async def test_weekly_schedule_write_refuses_unreadable_days(
+    auth: FakeAuth, client: AlexaThermostatClient, device: ThermostatDevice
+) -> None:
+    """A schedule with entries the parser could not read is never written back."""
+    auth.session.queue(load_fixture("weekly_schedule.json"))
+    schedule = replace(
+        await client.async_get_weekly_schedule(device), unreadable_days=frozenset({"Friday"})
+    )
+    sent = len(auth.session.calls)
+
+    with pytest.raises(AlexaApiError, match="Friday"):
+        await client.async_set_weekly_schedule(device, schedule)
+    assert len(auth.session.calls) == sent
+
+
 async def test_schedule_settings_and_range_payloads(
     auth: FakeAuth, client: AlexaThermostatClient, device: ThermostatDevice
 ) -> None:
@@ -323,10 +341,99 @@ async def test_set_fan_mode_payload(
     }
 
 
-async def test_state_query_reads_fresh_values(
+def _smart_state(*, fan_wired: bool, fan_mode: str | None) -> dict[str, Any]:
+    """The Amazon Smart Thermostat fixture with or without a fan wire and fan mode."""
+    response = load_fixture("state_smart_thermostat.json")
+    for feature in response["data"]["endpoint"]["features"]:
+        if feature["name"] == "hvac":
+            feature["configuration"]["numberOfFanStage"] = 1 if fan_wired else None
+        if feature["name"] == "mode":
+            value = {"value": fan_mode} if fan_mode else None
+            feature["properties"][0]["modeValue"] = value
+    return response
+
+
+def _fresh_reads(auth: FakeAuth) -> list[bool]:
+    """Whether each state read so far asked the device (LOW latency tolerance)."""
+    return [
+        "latencyToleranceValue: LOW" in call["json"]["query"]
+        for call in auth.session.calls
+        if "getThermostatStates" in call["json"]["query"]
+    ]
+
+
+async def test_state_is_read_from_the_cache(auth: FakeAuth, client: AlexaThermostatClient) -> None:
+    """Without a fan wire a missing fan mode is expected: the cached read is enough."""
+    auth.session.queue(_smart_state(fan_wired=False, fan_mode=None))
+    await client.async_get_state(ENDPOINT_ID)
+    await client.async_get_state(ENDPOINT_ID)
+    assert _fresh_reads(auth) == [False, False]
+
+
+async def test_cached_read_with_the_fan_mode_stays_cached(
     auth: FakeAuth, client: AlexaThermostatClient
 ) -> None:
-    """The cached read never returns the fan mode, so the state query asks for LOW latency."""
-    auth.session.queue(load_fixture("state_smart_thermostat.json"))
+    """Thermostats whose cache reports the fan mode never need the device read."""
+    auth.session.queue(_smart_state(fan_wired=True, fan_mode="2"))
+    state = await client.async_get_state(ENDPOINT_ID)
+    assert state.fan_mode == FanMode.AUTO
+    assert _fresh_reads(auth) == [False]
+
+
+async def test_missing_fan_mode_switches_the_thermostat_to_device_reads(
+    auth: FakeAuth, client: AlexaThermostatClient
+) -> None:
+    """A wired fan without a cached fan mode is read again from the device, and stays so."""
+    auth.session.queue(_smart_state(fan_wired=True, fan_mode=None))
+    auth.session.queue(_smart_state(fan_wired=True, fan_mode="3"))
+    state = await client.async_get_state(ENDPOINT_ID)
+    assert state.fan_mode == FanMode.CIRCULATE
+
     await client.async_get_state(ENDPOINT_ID)
-    assert "features(latencyToleranceValue: LOW)" in auth.session.calls[-1]["json"]["query"]
+    assert _fresh_reads(auth) == [False, True, True]
+    # Other thermostats still start from the cache.
+    await client.async_get_state("amzn1.alexa.endpoint.other")
+    assert _fresh_reads(auth)[-1] is False
+
+
+async def test_cached_read_with_errors_next_to_data_tries_the_device(
+    auth: FakeAuth, client: AlexaThermostatClient
+) -> None:
+    """A NOT_FOUND reported next to the state (not instead of it) triggers a device read."""
+    partial = _smart_state(fan_wired=True, fan_mode=None)
+    partial["errors"] = [{"message": "not found", "extensions": {"code": "NOT_FOUND"}}]
+    auth.session.queue(partial)
+    auth.session.queue(_smart_state(fan_wired=True, fan_mode="1"))
+    state = await client.async_get_state(ENDPOINT_ID)
+    assert state.fan_mode == FanMode.ON
+    assert _fresh_reads(auth) == [False, True]
+
+
+async def test_failed_device_read_falls_back_to_the_cache(
+    auth: FakeAuth, client: AlexaThermostatClient
+) -> None:
+    """An unreachable or slow device read never costs the thermostat its cached state."""
+    cached = _smart_state(fan_wired=True, fan_mode=None)
+    auth.session.queue(cached)
+    auth.session.queue(status=500, body="")
+    state = await client.async_get_state(ENDPOINT_ID)
+    assert state.fan_mode is None
+    assert state.target_setpoint is not None
+
+    # Once switched, a failing device read falls back to the cached read.
+    auth.session._queue.clear()  # the fake keeps replaying its last response
+    auth.session.queue(status=500, body="")
+    auth.session.queue(cached)
+    state = await client.async_get_state(ENDPOINT_ID)
+    assert state.target_setpoint is not None
+    assert _fresh_reads(auth) == [False, True, True, False]
+
+
+async def test_errors_without_data_still_raise(
+    auth: FakeAuth, client: AlexaThermostatClient
+) -> None:
+    """A cached read that has only errors is an error, as before."""
+    auth.session.queue({"errors": [{"message": "x", "extensions": {"code": "NOT_FOUND"}}]})
+    with pytest.raises(AlexaApiError):
+        await client.async_get_state(ENDPOINT_ID)
+    assert _fresh_reads(auth) == [False]

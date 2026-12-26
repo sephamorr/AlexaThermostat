@@ -9,7 +9,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_EMAIL
 from homeassistant.core import HomeAssistant
 
-from .api import ThermostatState
+from .api import WEEKDAYS, ThermostatState, WeeklySchedule
 from .const import CONF_DEVICE_UUID, CONF_TOKENS
 from .coordinator import AlexaThermostatConfigEntry
 
@@ -27,7 +27,7 @@ async def async_get_config_entry_diagnostics(
             "device": {**asdict(device), "operations": sorted(device.operations)},
             "state": _state(states[endpoint_id]) if endpoint_id in states else None,
             "schedule": (
-                asdict(coordinator.schedules[endpoint_id])
+                _schedule(coordinator.schedules[endpoint_id])
                 if endpoint_id in coordinator.schedules
                 else None
             ),
@@ -46,4 +46,10 @@ def _state(state: ThermostatState) -> dict[str, Any]:
     data = asdict(state)
     if state.supported_modes is not None:
         data["supported_modes"] = sorted(state.supported_modes)
+    return data
+
+
+def _schedule(schedule: WeeklySchedule) -> dict[str, Any]:
+    data = asdict(schedule)
+    data["unreadable_days"] = [day for day in WEEKDAYS if day in schedule.unreadable_days]
     return data

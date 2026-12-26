@@ -7,7 +7,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
 from .api import AlexaAuth, AlexaAuthError, AlexaError, AlexaThermostatClient
-from .card import async_register_card
+from .card import async_update_card
 from .const import CONF_AMAZON_DOMAIN, CONF_DEVICE_UUID, CONF_TOKENS
 from .coordinator import (
     AlexaThermostatConfigEntry,
@@ -55,7 +55,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlexaThermostatConfigEnt
         raise
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    await async_register_card(hass)
+    await async_update_card(hass, setting_up=entry)
     return True
 
 
@@ -63,4 +63,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: AlexaThermostatConfigEn
     """Unload a config entry."""
     if unloaded := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         await entry.runtime_data.auth.async_close()
+        await async_update_card(hass)
     return unloaded

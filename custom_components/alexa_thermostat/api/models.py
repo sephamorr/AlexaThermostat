@@ -153,6 +153,10 @@ class WeeklySchedule:
 
     scale: TemperatureScale
     days: tuple[tuple[ScheduleEntry, ...], ...]
+    # Weekdays with an entry the parser could not read in full (a missing setpoint,
+    # an unknown fan setting or activity). Writing them back would drop or change
+    # that entry, so a write is refused until each of these days is replaced.
+    unreadable_days: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         """Check there is one list of entries per weekday."""
@@ -168,7 +172,7 @@ class WeeklySchedule:
         index = WEEKDAYS.index(weekday)
         days = list(self.days)
         days[index] = tuple(sorted(entries, key=lambda entry: entry.start_minutes))
-        return WeeklySchedule(self.scale, tuple(days))
+        return WeeklySchedule(self.scale, tuple(days), self.unreadable_days - {weekday})
 
     def comfort(
         self, activity: ActivityType, weekday_index: int = 0

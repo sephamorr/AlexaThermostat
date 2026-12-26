@@ -28,9 +28,9 @@ from homeassistant.components.number import (
     SERVICE_SET_VALUE,
 )
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
-from homeassistant.const import ATTR_ENTITY_ID, SERVICE_TURN_OFF, STATE_ON
+from homeassistant.const import ATTR_ENTITY_ID, SERVICE_TURN_OFF, STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, State
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er, restore_state as rs
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 import pytest
@@ -41,11 +41,13 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.alexa_thermostat.api import (
     ActivityType,
+    AlexaConnectionError,
     FanMode,
     ScheduleEntry,
     Temperature,
     TemperatureScale,
     ThermostatMode,
+    ThermostatState,
 )
 from custom_components.alexa_thermostat.api.parser import parse_thermostat_state
 from custom_components.alexa_thermostat.const import DOMAIN
@@ -96,7 +98,8 @@ async def test_climate_extras(hass: HomeAssistant, setup_smart: MagicMock) -> No
         PRESET_AWAY,
         PRESET_SLEEP,
     ]
-    assert state.attributes[ATTR_PRESET_MODE] == PRESET_HOME
+    # The schedule period alone is not a preset; it is only reported as the period.
+    assert state.attributes[ATTR_PRESET_MODE] == PRESET_NONE
     assert state.attributes["schedule_period"] == "home"
 
 
@@ -122,6 +125,67 @@ async def test_sleep_preset_applies_schedule_temperature(
     state = hass.states.get(CLIMATE)
     assert state.attributes[ATTR_PRESET_MODE] == PRESET_SLEEP
     assert state.attributes["temperature"] == 55
+
+
+async def _poll(hass: HomeAssistant, entry: MockConfigEntry, **changes: object) -> None:
+    client = entry.runtime_data.client
+    client.async_get_state.return_value = replace(SMART_STATE, **changes)
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+
+async def test_preset_survives_a_poll_that_moves_other_setpoints(
+    hass: HomeAssistant, setup_smart: MagicMock, mock_config_entry: MockConfigEntry
+) -> None:
+    """Setpoints the preset did not write are not compared (only target, in HEAT)."""
+    await _preset(hass, PRESET_SLEEP)
+
+    # Caught up: the target the preset wrote; a lower setpoint that moved does not matter.
+    await _poll(
+        hass,
+        mock_config_entry,
+        target_setpoint=Temperature(55.0, F),
+        lower_setpoint=Temperature(55.0, F),
+    )
+    assert hass.states.get(CLIMATE).attributes[ATTR_PRESET_MODE] == PRESET_SLEEP
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"target_setpoint": Temperature(60.0, F)},
+        {"activity": ActivityType.SLEEP, "target_setpoint": Temperature(55.0, F)},
+        {"mode": ThermostatMode.COOL, "target_setpoint": Temperature(55.0, F)},
+    ],
+    ids=["setpoint changed", "next period", "mode changed"],
+)
+async def test_preset_ends_when_what_it_set_moves_on(
+    hass: HomeAssistant,
+    setup_smart: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    changes: dict[str, object],
+) -> None:
+    """A new target, the next schedule period or a mode change ends the preset."""
+    await _preset(hass, PRESET_SLEEP)
+    await _poll(hass, mock_config_entry, target_setpoint=Temperature(55.0, F))  # caught up
+    assert hass.states.get(CLIMATE).attributes[ATTR_PRESET_MODE] == PRESET_SLEEP
+
+    await _poll(hass, mock_config_entry, **changes)
+    assert hass.states.get(CLIMATE).attributes[ATTR_PRESET_MODE] == PRESET_NONE
+
+
+async def test_none_preset_clears_an_applied_preset(
+    hass: HomeAssistant, setup_smart: MagicMock
+) -> None:
+    """Choosing none forgets the applied preset and sends nothing."""
+    await _preset(hass, PRESET_SLEEP)
+    setup_smart.async_set_target_temperature.reset_mock()
+
+    await _preset(hass, PRESET_NONE)
+
+    assert hass.states.get(CLIMATE).attributes[ATTR_PRESET_MODE] == PRESET_NONE
+    setup_smart.async_set_target_temperature.assert_not_awaited()
+    setup_smart.async_set_mode.assert_not_awaited()
 
 
 async def test_preset_missing_from_schedule(hass: HomeAssistant, setup_smart: MagicMock) -> None:
@@ -239,6 +303,36 @@ async def test_set_schedule_replaces_only_given_days(
     assert schedule.day("Tuesday")[0] == ScheduleEntry(
         420, 68.0, 80.0, FanMode.AUTO, ActivityType.HOME
     )
+
+
+async def test_set_schedule_refuses_to_rewrite_unreadable_days(
+    hass: HomeAssistant, setup_smart: MagicMock
+) -> None:
+    """A day with entries the parser could not read is never written back as parsed."""
+    schedule = setup_smart.async_get_weekly_schedule.return_value
+    setup_smart.async_get_weekly_schedule.return_value = replace(
+        schedule, unreadable_days=frozenset({"Wednesday"})
+    )
+    monday = [{"time": "07:00", "low": 68, "high": 80}]
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(
+            DOMAIN,
+            "set_schedule",
+            {ATTR_ENTITY_ID: CLIMATE, "days": {"monday": monday}},
+            blocking=True,
+        )
+    assert err.value.translation_key == "schedule_unreadable"
+    assert err.value.translation_placeholders == {"days": "wednesday"}
+    setup_smart.async_set_weekly_schedule.assert_not_awaited()
+
+    # Replacing the unreadable day as well makes the write safe.
+    await hass.services.async_call(
+        DOMAIN,
+        "set_schedule",
+        {ATTR_ENTITY_ID: CLIMATE, "days": {"monday": monday, "wednesday": monday}},
+        blocking=True,
+    )
+    setup_smart.async_set_weekly_schedule.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -482,3 +576,51 @@ async def test_schedule_switch_shows_schedule(hass: HomeAssistant, setup_smart: 
     assert saturday == [
         {"time": "09:00", "low": 66.0, "high": 79.0, "activity": None, "fan_mode": None}
     ]
+
+
+async def test_thermostat_that_misses_the_first_poll_gets_its_entities_later(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth: MagicMock,
+    mock_client: MagicMock,
+) -> None:
+    """Secondary entities and fan/preset support appear when the thermostat first reports."""
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    (first,) = mock_client.async_get_thermostats.return_value
+    second = replace(first, endpoint_id="amzn1.alexa.endpoint.thermostat-2", name="Bedroom")
+    mock_client.async_get_thermostats.return_value = [first, second]
+    offline = {second.endpoint_id}
+    wired = replace(SMART_STATE, fan_stages=1)
+
+    async def get_state(endpoint_id: str) -> ThermostatState:
+        if endpoint_id in offline:
+            raise AlexaConnectionError("unreachable")
+        return wired
+
+    mock_client.async_get_state.side_effect = get_state
+    mock_config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    bedroom = "climate.bedroom"
+    assert hass.states.get(bedroom).state == STATE_UNAVAILABLE
+    assert hass.states.get("switch.bedroom_schedule") is None
+    assert hass.states.get("sensor.bedroom_schedule_period") is None
+
+    offline.clear()
+    await mock_config_entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    state = hass.states.get(bedroom)
+    assert state.attributes[ATTR_FAN_MODES] == ["on", "auto", "circulate"]
+    assert PRESET_SLEEP in state.attributes[ATTR_PRESET_MODES]
+    assert hass.states.get("switch.bedroom_schedule").state == STATE_ON
+    assert hass.states.get("switch.bedroom_vacation") is not None
+    assert hass.states.get("sensor.bedroom_schedule_period").state == "home"
+    assert hass.states.get("number.bedroom_display_brightness") is not None
+
+    # A later poll adds nothing twice.
+    entities = len(hass.states.async_all())
+    await mock_config_entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert len(hass.states.async_all()) == entities

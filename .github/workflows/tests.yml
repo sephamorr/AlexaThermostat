@@ -65,3 +65,13 @@ jobs:
 
       - name: Run tests
         run: python scripts/run_tests.py tests -v
+
+  card:
+    name: Schedule card
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # The runner's preinstalled Node is enough: the tests use only node:test.
+      - name: Run card tests
+        run: node --test tests/frontend/schedule_card.test.mjs

@@ -2,16 +2,57 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import NoReturn
 
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import AlexaAuthError, AlexaCommandError, AlexaError, ThermostatDevice, ThermostatState
 from .const import DOMAIN
-from .coordinator import AlexaThermostatCoordinator
+from .coordinator import AlexaThermostatConfigEntry, AlexaThermostatCoordinator
+
+type EntityFactory = Callable[
+    [AlexaThermostatCoordinator, ThermostatDevice, ThermostatState], Iterable[Entity]
+]
+
+
+@callback
+def async_add_entities_from_state(
+    entry: AlexaThermostatConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    factory: EntityFactory,
+) -> None:
+    """Add the entities a thermostat's reported state calls for, as soon as it reports.
+
+    Which secondary entities exist depends on what a thermostat reports. A thermostat
+    that fails the first poll (the coordinator leaves it out without failing setup),
+    or that reports a feature later, gets its entities on the first poll that has
+    them, instead of only after the entry is reloaded.
+    """
+    coordinator = entry.runtime_data.coordinator
+    added: set[str] = set()
+
+    @callback
+    def add_new() -> None:
+        states = coordinator.data or {}
+        new = [
+            entity
+            for device in coordinator.devices.values()
+            if (state := states.get(device.endpoint_id)) is not None
+            for entity in factory(coordinator, device, state)
+            if entity.unique_id not in added
+        ]
+        if new:
+            added.update(entity.unique_id for entity in new if entity.unique_id)
+            async_add_entities(new)
+
+    add_new()
+    entry.async_on_unload(coordinator.async_add_listener(add_new))
 
 
 class AlexaThermostatEntity(CoordinatorEntity[AlexaThermostatCoordinator]):

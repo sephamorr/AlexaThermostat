@@ -6,9 +6,9 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .api import ActivityType, ThermostatDevice
+from .api import ActivityType, ThermostatDevice, ThermostatState
 from .coordinator import AlexaThermostatConfigEntry, AlexaThermostatCoordinator
-from .entity import AlexaThermostatEntity
+from .entity import AlexaThermostatEntity, async_add_entities_from_state
 
 PARALLEL_UPDATES = 0
 
@@ -19,14 +19,15 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the schedule period sensor to thermostats that have a schedule."""
-    coordinator = entry.runtime_data.coordinator
-    states = coordinator.data or {}
-    async_add_entities(
-        AlexaSchedulePeriodSensor(coordinator, device)
-        for device in coordinator.devices.values()
-        if (state := states.get(device.endpoint_id)) is not None
-        and state.schedule_enabled is not None
-    )
+    async_add_entities_from_state(entry, async_add_entities, _sensors)
+
+
+def _sensors(
+    coordinator: AlexaThermostatCoordinator, device: ThermostatDevice, state: ThermostatState
+) -> list[SensorEntity]:
+    if state.schedule_enabled is None:
+        return []
+    return [AlexaSchedulePeriodSensor(coordinator, device)]
 
 
 class AlexaSchedulePeriodSensor(AlexaThermostatEntity, SensorEntity):

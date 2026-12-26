@@ -21,7 +21,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_TEMPERATURE, PRECISION_TENTHS, UnitOfTemperature
 from homeassistant.core import HomeAssistant, ServiceResponse, SupportsResponse
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -134,27 +134,36 @@ class AlexaThermostatClimate(AlexaThermostatEntity, ClimateEntity):
         super().__init__(coordinator, device)
         # None until a HEAT, COOL or AUTO mode has been seen (the first poll may be ECO).
         self._last_active_mode: ThermostatMode | None = None
-        # A Home/Away/Sleep preset applied from Home Assistant, shown until the
-        # schedule moves on or the setpoints change.
-        self._applied_preset: tuple[str, ThermostatState] | None = None
+        # A Home/Away/Sleep preset applied from Home Assistant and the state fields it
+        # set (plus mode and period), shown until the schedule moves on or one changes.
+        self._applied_preset: tuple[str, dict[str, Any]] | None = None
         self._remember_active_mode()
 
         can_change_mode = device.supports(Operation.SET_THERMOSTAT_MODE)
         self._attr_hvac_modes = list(HVAC_TO_ALEXA) if can_change_mode else [HVACMode.HEAT_COOL]
+
+    @property
+    def supported_features(self) -> ClimateEntityFeature:
+        """Return the features; schedule and fan support follow the reported state.
+
+        A property, not fixed at creation: a thermostat that failed the first poll
+        gains its presets and fan modes when it first reports.
+        """
         features = (
             ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
         )
-        if can_change_mode:
+        if self._device.supports(Operation.SET_THERMOSTAT_MODE):
             features |= (
                 ClimateEntityFeature.TURN_ON
                 | ClimateEntityFeature.TURN_OFF
                 | ClimateEntityFeature.PRESET_MODE
             )
-        if (state := self._state) is not None and state.schedule_enabled is not None:
+        state = self._state
+        if state is not None and state.schedule_enabled is not None:
             features |= ClimateEntityFeature.PRESET_MODE
         if state is not None and state.has_fan_control:
             features |= ClimateEntityFeature.FAN_MODE
-        self._attr_supported_features = features
+        return features
 
     @property
     def _scale(self) -> TemperatureScale:
@@ -318,7 +327,11 @@ class AlexaThermostatClimate(AlexaThermostatEntity, ClimateEntity):
 
     @property
     def preset_mode(self) -> str | None:
-        """Return eco, the preset applied from Home Assistant, or the schedule period."""
+        """Return eco, the preset applied from Home Assistant, or none.
+
+        The schedule period alone is not a preset: it is reported by the schedule
+        period sensor and the schedule_period attribute.
+        """
         state = self._state
         if state is None:
             return None
@@ -326,8 +339,6 @@ class AlexaThermostatClimate(AlexaThermostatEntity, ClimateEntity):
             return PRESET_ECO
         if self._applied_preset is not None:
             return self._applied_preset[0]
-        if state.schedule_enabled and state.activity is not None:
-            return ACTIVITY_TO_PRESET[state.activity]
         return PRESET_NONE
 
     @property
@@ -346,15 +357,16 @@ class AlexaThermostatClimate(AlexaThermostatEntity, ClimateEntity):
         super()._handle_coordinator_update()
 
     def _expire_applied_preset(self) -> None:
-        """Forget an applied preset once the schedule or the setpoints move on."""
+        """Forget an applied preset once the schedule or the setpoints it set move on.
+
+        Only the fields the preset wrote are compared, plus the period and the mode:
+        the other setpoints are not the preset's.
+        """
         if self._applied_preset is None:
             return
-        _, applied = self._applied_preset
+        _, expected = self._applied_preset
         state = self._state
-        if state is None or any(
-            getattr(state, key) != getattr(applied, key)
-            for key in ("activity", "target_setpoint", "lower_setpoint", "upper_setpoint", "mode")
-        ):
+        if state is None or any(getattr(state, key) != value for key, value in expected.items()):
             self._applied_preset = None
 
     def _remember_active_mode(self) -> None:
@@ -476,21 +488,24 @@ class AlexaThermostatClimate(AlexaThermostatEntity, ClimateEntity):
         mode = self._alexa_mode
         client = self.coordinator.client
         endpoint_id = self._device.endpoint_id
+        written: dict[str, Any]
         if mode == ThermostatMode.AUTO:
             await self._run(client.async_set_temperature_range(self._device, lower, upper))
-            self.coordinator.apply_optimistic(
-                endpoint_id, lower_setpoint=lower, upper_setpoint=upper
-            )
+            written = {"lower_setpoint": lower, "upper_setpoint": upper}
         elif mode in (ThermostatMode.HEAT, ThermostatMode.COOL):
             target = lower if mode == ThermostatMode.HEAT else upper
             await self._run(client.async_set_target_temperature(self._device, target))
-            self.coordinator.apply_optimistic(endpoint_id, target_setpoint=target)
+            written = {"target_setpoint": target}
         else:
             raise ServiceValidationError(
                 translation_domain=DOMAIN, translation_key="preset_needs_active_mode"
             )
+        self.coordinator.apply_optimistic(endpoint_id, **written)
         if (state := self._state) is not None:
-            self._applied_preset = (preset_mode, state)
+            self._applied_preset = (
+                preset_mode,
+                {**written, "activity": state.activity, "mode": state.mode},
+            )
         self.async_write_ha_state()
 
     async def _schedule(self, refresh: bool = False) -> WeeklySchedule:
@@ -544,6 +559,17 @@ class AlexaThermostatClimate(AlexaThermostatEntity, ClimateEntity):
                     translation_placeholders={"day": day},
                 )
             schedule = schedule.with_day(day, entries)
+        if schedule.unreadable_days:
+            # Writing the week back would drop or change entries we could not read.
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="schedule_unreadable",
+                translation_placeholders={
+                    "days": ", ".join(
+                        day.lower() for day in WEEKDAYS if day in schedule.unreadable_days
+                    )
+                },
+            )
         await self._run(self.coordinator.client.async_set_weekly_schedule(self._device, schedule))
         self.coordinator.store_schedule(self._device.endpoint_id, schedule)
 

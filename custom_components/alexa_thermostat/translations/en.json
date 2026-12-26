@@ -54,10 +54,12 @@
       "init": {
         "title": "Alexa Thermostat options",
         "data": {
-          "scan_interval": "Update interval"
+          "scan_interval": "Update interval",
+          "schedule_card": "Load the schedule card"
         },
         "data_description": {
-          "scan_interval": "How often to read the thermostat from Alexa, in seconds. Lower values react faster but make more requests to Amazon."
+          "scan_interval": "How often to read the thermostat from Alexa, in seconds. Lower values react faster but make more requests to Amazon.",
+          "schedule_card": "Add the weekly schedule editor card (custom:alexa-thermostat-schedule-card) to the dashboards. Reload the browser page after changing this."
         }
       }
     }
@@ -95,6 +97,9 @@
     },
     "unsupported_fan_mode": {
       "message": "The thermostat does not offer the {fan_mode} fan mode."
+    },
+    "schedule_unreadable": {
+      "message": "The thermostat's schedule has periods on {days} that this integration cannot read, so writing the schedule back would change them. Include those days in set_schedule to replace them."
     }
   },
   "entity": {

@@ -51,6 +51,21 @@ def raise_for_graphql_errors(response: dict[str, Any]) -> None:
     raise AlexaApiError(f"Alexa GraphQL error: {', '.join(codes)}", codes)
 
 
+def _unreachable(features: list[Any]) -> bool:
+    return any(
+        prop.get("reachabilityStatusValue") == "UNREACHABLE"
+        for feature in features
+        if isinstance(feature, dict) and feature.get("name") == "connectivity"
+        for prop in feature.get("properties") or []
+        if isinstance(prop, dict)
+    )
+
+
+def has_partial_state(response: dict[str, Any]) -> bool:
+    """Return True when a state response carries errors and features at once."""
+    return bool(response.get("errors")) and bool(_dig(response, "data", "endpoint", "features"))
+
+
 def parse_thermostats(response: dict[str, Any]) -> list[ThermostatDevice]:
     """Return the thermostats found in an Endpoints query response."""
     raise_for_graphql_errors(response)
@@ -92,6 +107,11 @@ def parse_thermostat_state(response: dict[str, Any]) -> ThermostatState:
     if not isinstance(features, list):
         raise AlexaApiError("State not available")
 
+    if _unreachable(features):
+        # Alexa keeps answering with the last values it received; only this says
+        # the thermostat is gone (the cached read notices within a few minutes).
+        raise AlexaApiError("State not available: thermostat unreachable")
+
     values: dict[str, Any] = {}
     for feature in features:
         feature_name = feature.get("name")
@@ -101,7 +121,9 @@ def parse_thermostat_state(response: dict[str, Any]) -> ThermostatState:
         for prop in feature.get("properties") or []:
             _read_property(feature, feature_name, prop, values)
 
-    if not values:
+    # Configuration (supported modes, fan stages and options, schedule limits) is
+    # listed even when the thermostat is unreachable; only values it read count.
+    if values.keys() <= _CONFIGURATION_FIELDS:
         raise AlexaApiError("State not available")
     return ThermostatState(**values)
 
@@ -123,14 +145,17 @@ def parse_weekly_schedule(response: dict[str, Any]) -> WeeklySchedule:
         raise AlexaApiError("Weekly schedule has no temperature scale") from err
 
     days: list[tuple[ScheduleEntry, ...]] = []
+    unreadable: set[str] = set()
     for weekday in WEEKDAYS:
-        entries = [
-            entry
-            for raw in schedule.get(weekday) or []
-            if (entry := _schedule_entry(raw)) is not None
-        ]
+        entries: list[ScheduleEntry] = []
+        for raw in schedule.get(weekday) or []:
+            entry, complete = _schedule_entry(raw)
+            if entry is not None:
+                entries.append(entry)
+            if not complete:
+                unreadable.add(weekday)
         days.append(tuple(sorted(entries, key=lambda entry: entry.start_minutes)))
-    return WeeklySchedule(scale, tuple(days))
+    return WeeklySchedule(scale, tuple(days), frozenset(unreadable))
 
 
 def raise_for_command_errors(response: dict[str, Any]) -> None:
@@ -224,6 +249,17 @@ def _read_property(
             values["max_schedule_entries"] = int(max_entries)
 
 
+# Fields filled from a feature's configuration rather than from a property value.
+_CONFIGURATION_FIELDS = frozenset(
+    {
+        "supported_modes",
+        "fan_stages",
+        "max_schedule_entries",
+        "fan_mode_instance",
+        "fan_mode_options",
+    }
+)
+
 _STAGE_FIELDS = {
     "primaryHeaterStage": ("heater_stage", "primaryHeaterStageValue"),
     "auxiliaryHeaterStage": ("aux_heater_stage", "auxiliaryHeaterStageValue"),
@@ -303,23 +339,31 @@ def _brightness(feature: dict[str, Any], prop: dict[str, Any]) -> tuple[str, Ran
     return key, RangeSetting(str(instance), value, minimum, maximum, step)
 
 
-def _schedule_entry(raw: Any) -> ScheduleEntry | None:
+def _schedule_entry(raw: Any) -> tuple[ScheduleEntry | None, bool]:
+    """Return the entry (None if unusable) and whether it was read in full.
+
+    An entry that is not read in full cannot be written back unchanged.
+    """
     if not isinstance(raw, dict):
-        return None
+        return None, False
     start = _number(raw.get("startTimeInMinutes"))
     lower = _number(_dig(raw, "setpoints", "lowerSetpoint"))
     upper = _number(_dig(raw, "setpoints", "upperSetpoint"))
     if start is None or lower is None or upper is None:
-        return None
-    try:
-        fan = FanMode(str(_dig(raw, "fanSetting", "mode")).upper())
-    except ValueError:
-        fan = None
+        return None, False
+    complete = True
+    fan = None
+    if (raw_fan := _dig(raw, "fanSetting", "mode")) is not None:
+        try:
+            fan = FanMode(str(raw_fan).upper())
+        except ValueError:
+            complete = False
     # Reads name the field activityType.activityType, writes activityType.type.
-    activity = _activity(
-        _dig(raw, "activityType", "activityType") or _dig(raw, "activityType", "type")
-    )
-    return ScheduleEntry(int(start), lower, upper, fan, activity)
+    raw_activity = _dig(raw, "activityType", "activityType") or _dig(raw, "activityType", "type")
+    activity = _activity(raw_activity) if raw_activity is not None else None
+    if raw_activity is not None and activity is None:
+        complete = False
+    return ScheduleEntry(int(start), lower, upper, fan, activity), complete
 
 
 def _temperature(prop: dict[str, Any]) -> Temperature | None:

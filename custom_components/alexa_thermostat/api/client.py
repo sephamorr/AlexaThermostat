@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from .exceptions import AlexaAuthError, AlexaConnectionError
+from .exceptions import AlexaApiError, AlexaAuthError, AlexaConnectionError, AlexaError
 from .models import (
     WEEKDAYS,
     Operation,
@@ -21,6 +21,7 @@ from .models import (
     WeeklySchedule,
 )
 from .parser import (
+    has_partial_state,
     parse_thermostat_state,
     parse_thermostats,
     parse_weekly_schedule,
@@ -31,6 +32,7 @@ from .queries import (
     GET_WEEKLY_SCHEDULE_MUTATION,
     GRAPHQL_PATH,
     SET_ENDPOINT_FEATURES_MUTATION,
+    THERMOSTAT_FRESH_STATE_QUERY,
     THERMOSTAT_STATE_QUERY,
 )
 
@@ -117,15 +119,56 @@ class AlexaThermostatClient:
     def __init__(self, auth: AuthProvider) -> None:
         """Wrap an authenticated login."""
         self._auth = auth
+        # Thermostats whose cached read misses the fan mode; read from the device
+        # instead. Kept in memory only: relearned with one extra read after a restart.
+        self._fresh_reads: set[str] = set()
 
     async def async_get_thermostats(self) -> list[ThermostatDevice]:
         """Return every enabled thermostat on the account."""
         return parse_thermostats(await self._graphql(ENDPOINTS_QUERY))
 
     async def async_get_state(self, endpoint_id: str) -> ThermostatState:
-        """Return the current state of one thermostat."""
-        response = await self._graphql(THERMOSTAT_STATE_QUERY, {"endpointId": endpoint_id})
-        return parse_thermostat_state(response)
+        """Return the current state of one thermostat.
+
+        Reads Alexa's cache, which is fast and works for any thermostat. Some
+        Amazon Smart Thermostats leave the fan mode out of the cached read, so a
+        thermostat with a wired fan whose cached read has no fan mode (or reports
+        an error next to its data) is read from the device from then on. When
+        that read fails, the cached read is used.
+        """
+        if endpoint_id in self._fresh_reads:
+            try:
+                return await self._read_state(endpoint_id, fresh=True)
+            except AlexaAuthError:
+                raise
+            except AlexaError as err:
+                _LOGGER.debug("Fresh read of %s failed, using the cache: %s", endpoint_id, err)
+                return await self._read_state(endpoint_id, fresh=False)
+
+        variables = {"endpointId": endpoint_id}
+        response = await self._graphql(THERMOSTAT_STATE_QUERY, variables)
+        try:
+            cached: ThermostatState | None = parse_thermostat_state(response)
+        except AlexaApiError:
+            if not has_partial_state(response):
+                raise
+            cached = None  # errors next to data, for example NOT_FOUND for the fan mode
+        if cached is not None and not (cached.has_fan_control and cached.fan_mode is None):
+            return cached
+
+        self._fresh_reads.add(endpoint_id)
+        try:
+            return await self._read_state(endpoint_id, fresh=True)
+        except AlexaAuthError:
+            raise
+        except AlexaError:
+            if cached is None:
+                raise
+            return cached
+
+    async def _read_state(self, endpoint_id: str, *, fresh: bool) -> ThermostatState:
+        query = THERMOSTAT_FRESH_STATE_QUERY if fresh else THERMOSTAT_STATE_QUERY
+        return parse_thermostat_state(await self._graphql(query, {"endpointId": endpoint_id}))
 
     async def async_set_target_temperature(
         self, device: ThermostatDevice, temperature: Temperature
@@ -180,7 +223,14 @@ class AlexaThermostatClient:
     async def async_set_weekly_schedule(
         self, device: ThermostatDevice, schedule: WeeklySchedule
     ) -> None:
-        """Replace the whole weekly schedule."""
+        """Replace the whole weekly schedule.
+
+        Refused when a day still holds an entry that was not read in full: writing
+        it back would silently drop or change that entry on the thermostat.
+        """
+        if schedule.unreadable_days:
+            days = ", ".join(day for day in WEEKDAYS if day in schedule.unreadable_days)
+            raise AlexaApiError(f"Schedule entries could not be read on {days}")
         await self._command(
             device,
             SCHEDULE_FEATURE,

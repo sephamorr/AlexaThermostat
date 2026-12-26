@@ -32,7 +32,7 @@ custom_components/alexa_thermostat/
   number.py            Display brightness numbers
   sensor.py            Schedule period sensor
   vacation.py          Vacation hold (schedule off + vacation temperatures kept in HA)
-  card.py              Serves frontend/ and loads the card on every dashboard (once per run)
+  card.py              Serves frontend/; loads the card only while the schedule_card option is on
   frontend/alexa-thermostat-schedule-card.js  Schedule editor card. Plain JS, no build step
   services.yaml        get_schedule / set_schedule (entity services on climate)
   diagnostics.py       Redacted diagnostics
@@ -43,6 +43,7 @@ custom_components/alexa_thermostat/
 tests/                 pytest + pytest-homeassistant-custom-component
   test_alexapy_contract.py  Real alexapy on a fake HTTP layer; other tests mock AlexaLogin
   fixtures/*.json      Real-shaped GraphQL responses used by every test layer
+  frontend/*.test.mjs  node --test tests for the schedule card's exported helpers
 scripts/generate_icon.py  Regenerates brand/ and assets/ PNGs with Pillow
 scripts/run_tests.py  Runs pytest on Home Assistant 2026.12; temporary, see its docstring
 .github/workflows/     validate.yml (HACS action + hassfest), tests.yml (ruff + pytest)
@@ -66,7 +67,9 @@ sign-in: config flow form -> proxy_view.async_start_sign_in -> external step ope
          -> Amazon lands on /ap/maplanding -> redirect to /auth/alexa_thermostat/callback
          -> flow resumes -> AlexaAuth.async_finish_proxy_login() (code -> refresh token)
 setup:   AlexaAuth.async_resume() (refresh token) -> client.async_get_thermostats()
-         -> coordinator first refresh -> one AlexaThermostatClimate per device
+         -> coordinator first refresh -> one AlexaThermostatClimate per device. Other
+         platforms add their entities through entity.async_add_entities_from_state, which
+         also runs on every update, so a device that missed the first poll gets them later
 poll:    coordinator._async_update_data -> client.async_get_state(endpoint_id) per device
          (a failing device is left out and goes unavailable; only all-failed is UpdateFailed)
          -> client.async_get_weekly_schedule every SCHEDULE_REFRESH_INTERVAL (1 hour) for
@@ -118,17 +121,35 @@ Response path `data.endpoint.features[]`, each with `name` and `properties[]`:
 | feature `thermostat`, configuration | `supportedModes` (Amazon Smart Thermostat: HEAT, COOL, AUTO, OFF; no ECO) | `supported_modes` |
 | feature `thermostatConfiguration`, property `allowedTemperatureRange` | `heating`/`cooling` `{minimum, maximum}` | `heating_bounds`, `cooling_bounds` |
 | feature `range` named "Active/Inactive Brightness" (instances 1 and 2) | `rangeValue.value`, `supportedRange` | `active_brightness`, `inactive_brightness` |
+| feature `connectivity`, property `reachability` | `reachabilityStatusValue` (`OK`, `UNREACHABLE`) | `UNREACHABLE` raises "State not available" |
 
 `value` can arrive as a string; the parser converts it. An empty or null `features` means
-"State not available" and raises `AlexaApiError`.
+"State not available" and raises `AlexaApiError`, and so do features that carry only
+configuration (supported modes, fan stages and options, schedule limits) and no property values
+(`tests/fixtures/state_features_without_values.json`).
+
+**An unplugged thermostat keeps reporting its last values** (tested by unplugging one on
+2026-12-26), with no error, from both the cached and the LOW read. Only
+`connectivity.reachability` says so (`tests/fixtures/state_unreachable.json`): LOW reports
+`UNREACHABLE` at once, still in about 0.2 s; the cached read about 3.5 minutes after the last
+report. Back online, the cached read shows `OK` within seconds. Every property also carries
+`error` (`NOT_FOUND` with a null value for a missing setpoint), `accuracy` and `timeOfSample`;
+the parser only needs the null value.
 
 Feature `operations` are empty in the discovery query for every feature except `thermostat`, but
 the state query lists them (for example `thermostatSchedule` has `getWeeklySchedule`,
 `setWeeklySchedule`, `setScheduleState`, `setAdaptiveRecovery`). Gate entities on reported
 properties, not on discovered operations.
 
-**Read state with `features(latencyToleranceValue: LOW)`.** The default (cached) read answers
-`NOT_FOUND` for the fan mode on some devices (others return it); LOW asks the device and is just as fast (about 0.2 s). Fan mode is
+**State is read from the cache first, from the device only when needed.** The default
+(cached) read was seen answering `NOT_FOUND` for the fan mode (2026-12-13); on 2026-12-26 the
+cached read of three Amazon Smart Thermostats (two with a fan wire) matched the LOW read exactly,
+fan mode included, with no errors;
+`features(latencyToleranceValue: LOW)` asks the device and was just as fast (about 0.2 s) on
+the Amazon Smart Thermostat, but is unverified on other brands and offline devices.
+`client.async_get_state` switches a thermostat to LOW reads (in memory, per run) when its cached
+read has a wired fan but no fan mode, or errors next to its data; a failed LOW read falls back to
+the cached read. Fan mode is
 feature `mode` (instance 5 on the Amazon Smart Thermostat) whose configuration is named "Fan
 Mode", options "1" On, "2" Auto, "3" Circulate. Alexa lists that feature even when no fan wire
 (G) is connected; then the `hvac` configuration has no `numberOfFanStage`, there is no `fanStage`
@@ -275,13 +296,33 @@ rejects a command** (for example `{"errors": [{"code": "BAD_REQUEST"}]}`), so
   alexapy's own proxy computes it once, and codes expire every 30 seconds.
 - **Amazon shows the device as "Alexa Media Player".** alexapy hardcodes that name in its
   `/auth/register` payload. Cosmetic; changing it would mean patching alexapy.
-- **The schedule card is served by the integration** (`card.py`: a static path plus
-  `frontend.add_extra_js_url`, with `?v=<content hash>` so browsers drop a stale copy). `frontend` is
-  an `after_dependency`, not a dependency: the test harness has no `hass_frontend`. The card reads
-  the Schedule switch's `days` attribute and saves through `set_schedule`; keep the attribute shape
-  and the service schema in step with it. Python tests cannot run it: check changes in a browser
-  against a fake `hass` object (states, entities, callService). Home Assistant core does not accept
-  frontend code in integrations, so the card would move to its own repository for core.
+- **The schedule card is served by the integration and opt-in** (`card.py`: a static path,
+  always registered, plus `frontend.add_extra_js_url` with `?v=<content hash>` so browsers drop a
+  stale copy). It is only added to the frontend while a loaded entry has the `schedule_card`
+  option on (off by default; the maintainer asked that it never load for users who do not want
+  it). `async_update_card` runs on setup and unload and adds or removes the module to match.
+  `frontend` is an `after_dependency`, not a dependency: the test harness has no
+  `hass_frontend`. The card reads the Schedule switch's `days` attribute and saves through
+  `set_schedule`, sending only the days that differ from what it loaded (sending all seven
+  would revert days changed in the Alexa app since the hourly read). Before saving it calls
+  `get_schedule` (response keyed by entity id; it also refreshes the attribute) and stops if a
+  day it is about to send changed since the edit started (`conflictingDays`). Keep the attribute
+  shape, the `get_schedule` response and the service schema in step with it. Its pure helpers
+  (`normalize`, `sortDay`, `validate`, `serviceDays`, `conflictingDays`) and the save flow are
+  tested with `node --test` (`tests/frontend/`); check the rest
+  in a browser against a fake `hass` object (states, entities, callService). Home Assistant core
+  does not accept frontend code in integrations, so the card would move to its own repository
+  for core.
+- **Schedule writes are always the whole week**, so an entry the parser cannot read in full
+  (missing setpoint, unknown fan setting or activity) would be lost on the next write.
+  `parse_weekly_schedule` marks such days in `WeeklySchedule.unreadable_days`;
+  `client.async_set_weekly_schedule` refuses to write while any remain, and `set_schedule`
+  raises `schedule_unreadable` unless the call replaces those days.
+- **`preset_mode` is `none` unless ECO or a preset applied from Home Assistant is active.** The
+  schedule period alone is reported by the period sensor and the `schedule_period` attribute,
+  not as a preset (reporting it changed `preset_mode` for existing automations). An applied
+  preset ends when a field it wrote, the period or the mode changes. Other setpoints are not
+  compared: they are not the preset's, and a change to them says nothing about the hold.
 - **Never read another integration's config entries or credentials** (for example Alexa Media
   Player's `oauth` tokens), not even read-only. The HACS review (hacs/default PR #12832) rejected
   that shortcut. `tests/test_config_flow.py::test_alexa_media_player_entries_are_never_read`
@@ -334,6 +375,10 @@ a second "off" sent nothing at all, leaving that temperature held. The app's fla
   brings back the schedule's setpoint. The `power` feature answers `NOT_FOUND` for `turnOff`: the
   Amazon Smart Thermostat has no power feature, so the `turnOff` fallback never applies to it and
   `power_on` stays None.
+- A single `setTargetSetpoint` in HEAT (55 -> 54) and in COOL (90 -> 89) leaves
+  `lowerSetpoint` and `upperSetpoint` unchanged for at least 10 s (2026-12-26). In AUTO the
+  thermostat keeps reporting the last single target, which `setTemperatureRange` does not
+  change; it is ignored in AUTO.
 - `setThermostatMode COOL` and `AUTO` (with the room well below the cool setpoint): the mode reads
   back at once and the thermostat takes the current schedule period's setpoints (COOL target = the
   period's upper value; AUTO low/high = the period's pair). Switching modes rewrote the stored
@@ -344,6 +389,7 @@ a second "off" sent nothing at all, leaving that temperature held. The app's fla
 Confirm these on hardware before relying on them, and update this list when you do:
 
 - The `power` feature on thermostats other than the Amazon Smart Thermostat.
+- Reads (cached or LOW) and `reachability` on thermostats of other brands.
 - The browser sign-in with Home Assistant behind a reverse proxy or Nabu Casa remote access. It was
   tested end to end only on amazon.com with a local Home Assistant URL (v0.4.0-beta.3).
 - alexapy newer than 1.37.1 against Amazon. A user ran 1.37.1 (issue #15); 1.40.2 passed the
@@ -359,6 +405,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements_test.txt
 pip install homeassistant==2026.12.2  # the test harness still pins 2026.10.4
 python scripts/run_tests.py tests -q   # full suite, about 20 seconds
+node --test tests/frontend/schedule_card.test.mjs   # schedule card helpers, no dependencies
 ruff check . && ruff format --check .
 python scripts/generate_icon.py    # only when changing the icon (needs Pillow)
 ```
@@ -390,7 +437,7 @@ Workflow actions are pinned to commit SHAs; Dependabot (`.github/dependabot.yml`
 | Polling or optimistic behavior | `coordinator.py`, `const.py`, `tests/test_climate.py` |
 | New config option | `config_flow.py` (OptionsFlowHandler), `const.py`, `translations/en.json` |
 | Schedule, presets, vacation, display settings | `api/parser.py`, `api/client.py`, `climate.py`, `switch.py`, `number.py`, `sensor.py`, `vacation.py`, `tests/test_schedule_features.py` |
-| Schedule card | `frontend/alexa-thermostat-schedule-card.js`, `card.py`, `tests/test_card.py` |
+| Schedule card | `frontend/alexa-thermostat-schedule-card.js`, `card.py`, `tests/test_card.py`, `tests/frontend/schedule_card.test.mjs` |
 
 ## Releasing
 

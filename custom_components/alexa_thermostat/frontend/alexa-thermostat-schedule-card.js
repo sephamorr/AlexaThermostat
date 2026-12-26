@@ -1,5 +1,6 @@
-// Weekly schedule editor for Alexa Thermostat. Served and loaded by the integration
-// (card.py), so it needs no dashboard resource. No build step: plain custom elements.
+// Weekly schedule editor for Alexa Thermostat. Served by the integration (card.py) and
+// loaded when its "Load the schedule card" option is on. No build step: plain custom
+// elements. The pure helpers are exported for tests/frontend/schedule_card.test.mjs.
 //
 // Config:
 //   type: custom:alexa-thermostat-schedule-card
@@ -28,23 +29,36 @@ const MAX_ENTRIES = 7; // Amazon Smart Thermostat; the service checks the real l
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
-function normalize(days) {
+// The Schedule switch's `days` attribute as the card's editable copy: every day present,
+// times as HH:MM, optional fields null, periods sorted by start time.
+export function normalize(days) {
   const result = {};
   for (const day of DAYS) {
     const entries = Array.isArray(days?.[day]) ? days[day] : [];
-    result[day] = entries.map((entry) => ({
-      time: String(entry.time ?? "00:00").slice(0, 5),
-      low: entry.low,
-      high: entry.high,
-      activity: entry.activity ?? null,
-      fan_mode: entry.fan_mode ?? null,
-    }));
+    result[day] = sortDay(
+      entries.map((entry) => ({
+        time: String(entry.time ?? "00:00").slice(0, 5),
+        low: entry.low,
+        high: entry.high,
+        activity: entry.activity ?? null,
+        fan_mode: entry.fan_mode ?? null,
+      })),
+    );
   }
   return result;
 }
 
-function sortDay(entries) {
+export function sortDay(entries) {
   return [...entries].sort((a, b) => a.time.localeCompare(b.time));
+}
+
+function serviceDay(entries) {
+  return sortDay(entries).map((entry) => {
+    const out = { time: entry.time, low: entry.low, high: entry.high };
+    if (entry.activity) out.activity = entry.activity;
+    if (entry.fan_mode) out.fan_mode = entry.fan_mode;
+    return out;
+  });
 }
 
 // Returns an error message for the edited schedule, or null when it can be saved.
@@ -69,18 +83,31 @@ export function validate(days) {
   return null;
 }
 
-// The set_schedule service data: sorted periods, no null optional fields.
-export function serviceDays(days) {
+// The set_schedule service data: sorted periods, no null optional fields. Only the days
+// that differ from `original` (the normalized schedule the edit started from) are sent,
+// so a day changed elsewhere (for example in the Alexa app) since the card last read
+// the schedule is left alone: set_schedule keeps the days it is not given.
+export function serviceDays(days, original = null) {
   const result = {};
   for (const day of DAYS) {
-    result[day] = sortDay(days[day]).map((entry) => {
-      const out = { time: entry.time, low: entry.low, high: entry.high };
-      if (entry.activity) out.activity = entry.activity;
-      if (entry.fan_mode) out.fan_mode = entry.fan_mode;
-      return out;
-    });
+    const entries = serviceDay(days[day]);
+    if (original && JSON.stringify(entries) === JSON.stringify(serviceDay(original[day]))) {
+      continue;
+    }
+    result[day] = entries;
   }
   return result;
+}
+
+// The days about to be saved that were changed elsewhere since the edit started: their
+// `fresh` version (normalized, just read from Alexa) differs from `original`. Saving them
+// would silently replace that change, so the card stops and lets the user decide.
+export function conflictingDays(original, fresh, days) {
+  return DAYS.filter(
+    (day) =>
+      day in days &&
+      JSON.stringify(serviceDay(fresh[day])) !== JSON.stringify(serviceDay(original[day])),
+  );
 }
 
 const STYLE = `
@@ -113,6 +140,7 @@ class AlexaThermostatScheduleCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._days = null; // the edited copy
+    this._original = null; // the normalized schedule the copy started from
     this._source = null; // JSON of the attribute the copy started from
     this._dirty = false;
     this._saving = false;
@@ -143,6 +171,7 @@ class AlexaThermostatScheduleCard extends HTMLElement {
     if (!config?.entity) throw new Error("Set entity to a thermostat's Schedule switch.");
     this._config = config;
     this._days = null;
+    this._original = null;
     this._source = null;
     this._dirty = false;
     if (this._hass) this._render();
@@ -155,10 +184,11 @@ class AlexaThermostatScheduleCard extends HTMLElement {
     if (source === this._source && this._rendered) return;
     if (!this._dirty || this._days === null) {
       this._source = source;
-      this._days = state?.attributes.days ? normalize(state.attributes.days) : null;
+      this._load(state);
       this._render();
     } else {
-      this._source = source; // keep the user's edits; Revert shows the new schedule
+      // Keep the user's edits and the schedule they started from; Revert shows the new one.
+      this._source = source;
     }
   }
 
@@ -354,9 +384,14 @@ class AlexaThermostatScheduleCard extends HTMLElement {
     this._revertButton.disabled = !this._dirty || this._saving;
   }
 
+  _load(state) {
+    this._original = state?.attributes.days ? normalize(state.attributes.days) : null;
+    this._days = this._original === null ? null : clone(this._original);
+  }
+
   _revert() {
     const state = this._hass.states[this._config.entity];
-    this._days = state?.attributes.days ? normalize(state.attributes.days) : null;
+    this._load(state);
     this._source = sourceKey(state);
     this._dirty = false;
     this._error = null;
@@ -370,16 +405,39 @@ class AlexaThermostatScheduleCard extends HTMLElement {
       this._updateActions();
       return;
     }
+    const days = serviceDays(this._days, this._original);
+    if (Object.keys(days).length === 0) {
+      this._revert(); // edited back to what was read: nothing to save
+      return;
+    }
     this._saving = true;
     this._error = null;
     this._updateActions();
     try {
-      await this._hass.callService(
+      // The view can be up to an hour old. Read the schedule again (this also refreshes the
+      // Schedule switch's attribute) and stop if a day about to be saved changed meanwhile.
+      const result = await this._hass.callService(
         DOMAIN,
-        "set_schedule",
-        { days: serviceDays(this._days) },
+        "get_schedule",
+        {},
         { entity_id: climate },
+        true,
+        true,
       );
+      const fresh = result?.response?.[climate]?.days;
+      if (fresh) {
+        const conflicts = conflictingDays(this._original, normalize(fresh), days);
+        if (conflicts.length > 0) {
+          const names = conflicts.map((day) => DAY_LABELS[day]).join(", ");
+          this._saving = false;
+          this._error =
+            `Not saved: ${names} changed elsewhere since you started editing. ` +
+            "Revert to see the current schedule.";
+          this._updateActions();
+          return;
+        }
+      }
+      await this._hass.callService(DOMAIN, "set_schedule", { days }, { entity_id: climate });
       this._dirty = false;
       this._saving = false;
       this._revert(); // show what the integration stored

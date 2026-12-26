@@ -37,9 +37,10 @@ standard thermostat card, automations, voice assistants and history.
 - Whether the system is heating, cooling, running the fan or idle (`hvac_action`), and the
   setpoint limits the thermostat allows.
 - On thermostats with a weekly schedule (the Amazon Smart Thermostat):
-  - **Home, Away and Sleep presets.** The preset shows the current schedule period. Choosing one
-    applies that period's temperatures from the schedule until the next scheduled period, like a
-    manual change in the Alexa app.
+  - **Home, Away and Sleep presets.** Choosing one applies that period's temperatures from the
+    schedule until the next scheduled period, like a manual change in the Alexa app. The preset
+    is `none` otherwise; the current schedule period is the **Schedule period** sensor (and the
+    climate entity's `schedule_period` attribute).
   - A **Schedule** switch (off holds the current temperature) and an **Adaptive recovery**
     switch.
   - **Vacation**: a switch plus vacation heat and cool temperatures, working like the Alexa
@@ -159,9 +160,10 @@ The Amazon Smart Thermostat allows up to 7 entries per day.
 
 ### Schedule card
 
-The integration ships a dashboard card that shows and edits the weekly schedule. It loads
-automatically, so there is no resource to add. Edit a dashboard, **Add card**, and search for
-**Alexa Thermostat schedule**, or use YAML:
+The integration ships a dashboard card that shows and edits the weekly schedule. It is off by
+default: turn on **Load the schedule card** under **Settings > Devices & services > Alexa
+Thermostat > Configure**, then reload the browser page. There is no resource to add. Edit a
+dashboard, **Add card**, and search for **Alexa Thermostat schedule**, or use YAML:
 
 ```yaml
 type: custom:alexa-thermostat-schedule-card
@@ -171,9 +173,11 @@ title: Living room   # optional
 
 Each day lists its periods (start time, Home/Away/Sleep, heat and cool temperatures). Add or
 remove periods, copy a day to the weekdays, the weekend or every day, then **Save**, which calls
-`set_schedule`. Edits stay local until saved, and **Revert** discards them. The card finds the
-thermostat through the Schedule switch's device; set `climate_entity` if it cannot. After an update,
-reload the browser page once to get the new card.
+`set_schedule` with only the days you changed. Before saving it reads the schedule again: if a
+day you edited was changed elsewhere (for example in the Alexa app) since you started, nothing is
+saved and the card says so, keeping your edits; **Revert** then shows the current schedule.
+Edits stay local until saved, and **Revert** discards them. The card finds the thermostat through the Schedule switch's device; set
+`climate_entity` if it cannot. After an update, reload the browser page once to get the new card.
 
 ### Read-only Markdown card
 

@@ -14,7 +14,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .api import AlexaError, AlexaThermostatClient, ThermostatDevice, ThermostatState
 from .coordinator import AlexaThermostatConfigEntry, AlexaThermostatCoordinator
-from .entity import AlexaThermostatEntity
+from .entity import AlexaThermostatEntity, async_add_entities_from_state
 from .schedule import ATTR_DAYS, schedule_days
 from .vacation import async_apply_vacation_temperatures, vacation_settings
 
@@ -52,22 +52,20 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add a switch for each schedule setting a thermostat reports."""
-    coordinator = entry.runtime_data.coordinator
-    states = coordinator.data or {}
+    async_add_entities_from_state(entry, async_add_entities, _switches)
+
+
+def _switches(
+    coordinator: AlexaThermostatCoordinator, device: ThermostatDevice, state: ThermostatState
+) -> list[SwitchEntity]:
     entities: list[SwitchEntity] = [
         AlexaThermostatSwitch(coordinator, device, description)
-        for device in coordinator.devices.values()
         for description in SWITCHES
-        if (state := states.get(device.endpoint_id)) is not None
-        and getattr(state, description.field) is not None
+        if getattr(state, description.field) is not None
     ]
-    entities.extend(
-        AlexaVacationSwitch(coordinator, device)
-        for device in coordinator.devices.values()
-        if (state := states.get(device.endpoint_id)) is not None
-        and state.schedule_enabled is not None
-    )
-    async_add_entities(entities)
+    if state.schedule_enabled is not None:
+        entities.append(AlexaVacationSwitch(coordinator, device))
+    return entities
 
 
 class AlexaThermostatSwitch(AlexaThermostatEntity, SwitchEntity):

@@ -21,16 +21,18 @@ query Endpoints {
 }
 """
 
+# The default read answers from Alexa's cache. THERMOSTAT_FRESH_STATE_QUERY asks
+# the device (latencyToleranceValue LOW): on some Amazon Smart Thermostats only
+# that read returns the fan mode. The client uses it only for those devices.
 THERMOSTAT_STATE_QUERY = """
 query getThermostatStates($endpointId: String!) {
   endpoint(id: $endpointId) {
-    # LOW latency tolerance reads fresh values; the default (cached) read
-    # answers NOT_FOUND for the fan mode. Measured just as fast.
-    features(latencyToleranceValue: LOW) {
+    features {
       name
       instance
       properties {
         name
+        ... on Reachability { reachabilityStatusValue }
         ... on RangeValue { rangeValue { value } }
         ... on Setpoint { value { value scale } }
         ... on TemperatureSensor { value { value scale } }
@@ -75,6 +77,10 @@ query getThermostatStates($endpointId: String!) {
   }
 }
 """
+
+THERMOSTAT_FRESH_STATE_QUERY = THERMOSTAT_STATE_QUERY.replace(
+    "features {", "features(latencyToleranceValue: LOW) {", 1
+)
 
 SET_ENDPOINT_FEATURES_MUTATION = """
 mutation setEndpointFeatures($featureControlRequests: [FeatureControlRequest!]!) {
